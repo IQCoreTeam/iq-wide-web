@@ -46,7 +46,8 @@ export function renderGrid(lines: string[], opts: GridOpts): Buffer {
   return encodePng(width, height, img);
 }
 
-function drawGlyph(
+/** Stamp one glyph onto an RGB buffer with its top-left corner at (ox, oy). */
+export function drawGlyph(
   img: Buffer,
   imgWidth: number,
   g: Glyph,
