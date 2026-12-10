@@ -10,6 +10,7 @@ import { getFont } from "../skill-card/unifont";
 
 // The white box, in template pixels. Its width holds whole 32px syllables.
 const BOX = { x: 208, y: 664, width: 608, height: 304 };
+const BORDER = 8;
 const PAD = 16;
 const SCALE = 2; // a Hangul glyph is 16x16 font pixels
 const LINE_HEIGHT = 16 * SCALE + 6;
@@ -21,8 +22,11 @@ export function renderLockedCard(ciphertext: string): Buffer {
   template ??= decodePng(readFileSync(join(process.cwd(), "public", "cards", "hanlock.png")));
   const { width, height } = template;
   const rgb = Buffer.from(template.rgb);
-  for (let y = BOX.y; y < BOX.y + BOX.height; y++) {
-    rgb.fill(0xff, (y * width + BOX.x) * 3, (y * width + BOX.x + BOX.width) * 3);
+  // a black frame, then the white box inside it
+  for (const [grow, value] of [[BORDER, 0x00], [0, 0xff]]) {
+    for (let y = BOX.y - grow; y < BOX.y + BOX.height + grow; y++) {
+      rgb.fill(value, (y * width + BOX.x - grow) * 3, (y * width + BOX.x + BOX.width + grow) * 3);
+    }
   }
 
   const font = getFont();
