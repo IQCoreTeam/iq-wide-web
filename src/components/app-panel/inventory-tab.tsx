@@ -132,8 +132,7 @@ function shortSig(sig: string): string {
  *  - `text`: body we already hold (inline rows ride in the inventory feed).
  *  - `image`: ask the gateway's /img route for the bytes (it unwraps Code In
  *    `{kind, body}` rows, so this also covers session / linked-list uploads).
- *  Non-inline bodies are never fetched here: /img either renders or 404s,
- *  and the card falls back to a stub with the chunk count. */
+ *  Otherwise the card is a stub with the chunk count and an Open link. */
 interface Preview {
   tag: string;
   text?: string;
@@ -141,10 +140,19 @@ interface Preview {
   image?: boolean;
 }
 
+const THUMB_MAX_CHUNKS = 150; // about 540 KB at 3.6 KB a chunk
+
 function previewOf(entry: InventoryEntry): Preview {
   const meta = parseMetadata(entry);
   const tag = meta?.filename ?? meta?.filetype ?? "inscription";
-  if (!isInline(entry)) return { tag, image: true };
+  if (!isInline(entry)) {
+    // The gateway assembles a chunked body from chain, one transaction per
+    // chunk, so a thumbnail request for a video or a large file costs the
+    // whole file. Those wait for Open; only a small body that can be a
+    // picture is fetched up front.
+    const heavy = (meta?.total_chunks ?? 1) > THUMB_MAX_CHUNKS || /^(video|audio)\//.test(meta?.filetype ?? "");
+    return { tag, image: !heavy };
+  }
 
   const row = parseInlineRow(entry);
   // Code In board rows (iq6900): `{ kind: text|ascii|image|file|audio|token, body, who }`.
