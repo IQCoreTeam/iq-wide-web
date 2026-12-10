@@ -10,7 +10,8 @@ import { getFont } from "../skill-card/unifont";
 
 // The white box, in template pixels. Its width holds whole 32px syllables.
 const BOX = { x: 208, y: 664, width: 608, height: 304 };
-const BORDER = 8;
+const FRAME = [[20, 0xff], [16, 0x00], [12, 0xff], [8, 0x00], [0, 0xff]]; // [pixels outside the box, grey level]
+const CORNER = 4;
 const PAD = 16;
 const SCALE = 2; // a Hangul glyph is 16x16 font pixels
 const LINE_HEIGHT = 16 * SCALE + 6;
@@ -22,10 +23,15 @@ export function renderLockedCard(ciphertext: string): Buffer {
   template ??= decodePng(readFileSync(join(process.cwd(), "public", "cards", "hanlock.png")));
   const { width, height } = template;
   const rgb = Buffer.from(template.rgb);
-  // a black frame, then the white box inside it
-  for (const [grow, value] of [[BORDER, 0x00], [0, 0xff]]) {
-    for (let y = BOX.y - grow; y < BOX.y + BOX.height + grow; y++) {
-      rgb.fill(value, (y * width + BOX.x - grow) * 3, (y * width + BOX.x + BOX.width + grow) * 3);
+  // A dialog-box frame, painted from the outside in: a thin black line, a
+  // white gap, a thick black line, then the white box. Each layer loses its
+  // corner pixels, which rounds the frame the way pixel art does.
+  for (const [grow, value] of FRAME) {
+    const top = BOX.y - grow;
+    const bottom = BOX.y + BOX.height + grow;
+    for (let y = top; y < bottom; y++) {
+      const notch = y < top + CORNER || y >= bottom - CORNER ? CORNER : 0;
+      rgb.fill(value, (y * width + BOX.x - grow + notch) * 3, (y * width + BOX.x + BOX.width + grow - notch) * 3);
     }
   }
 
