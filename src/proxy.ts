@@ -39,13 +39,23 @@ const isIdent = (s: string) => s.toLowerCase().endsWith(".sol") || PUBKEY_RE.tes
 // domain that CNAME'd into us gets the host-routing treatment below.
 const OWN_HOSTS = new Set(["browser.iqlabs.dev", "localhost", "127.0.0.1"]);
 
+// Internal app routes that belong exclusively to the main browser host
+// (browser.iqlabs.dev). On wrapping SNS hosts (*.sol.site / *.sol) they must
+// never be reachable directly — in particular, /site/<treeTxId> would let an
+// attacker serve arbitrary on-chain HTML/JS on a victim's .sol.site origin.
+const OWN_HOST_ONLY_PREFIXES = new Set(["site", "table", "api"]);
+
+function normalizeHost(host: string): string {
+  return host.trim().toLowerCase().split(":")[0].replace(/\.+$/, "");
+}
+
 // Turn a wrapping Host (e.g. "zo-iq.sol.site") into the SNS name to look up
 // ("zo-iq"). Returns null when the Host is one of ours or has no usable name.
 // Mirrors the gateway's host-routing: it strips a known public suffix and uses
 // the leading label as the .sol name. We accept ".sol.site" (sol.site infra)
 // and a bare ".sol" Host, which is all the gateway resolves today.
 function snsNameFromHost(host: string): string | null {
-  const h = host.toLowerCase().split(":")[0];
+  const h = normalizeHost(host);
   if (!h || OWN_HOSTS.has(h)) return null;
   for (const suffix of [".sol.site", ".sol"]) {
     if (h.endsWith(suffix)) {
@@ -54,6 +64,50 @@ function snsNameFromHost(host: string): string | null {
     }
   }
   return null;
+}
+
+// True for any SNS host (including multi-label subdomains like a.b.sol.site)
+// that must stay isolated from browser.iqlabs.dev's internal routes.
+function isWrappingSnsHost(host: string): boolean {
+  const h = normalizeHost(host);
+  if (!h || OWN_HOSTS.has(h)) return false;
+  return h === "sol.site" || h.endsWith(".sol.site") || h.endsWith(".sol");
+}
+
+function firstPathSegment(pathname: string): string {
+  const raw = pathname.split("/").filter(Boolean)[0] ?? "";
+  try {
+    return decodeURIComponent(raw).split("/").filter(Boolean)[0]?.toLowerCase() ?? "";
+  } catch {
+    return raw.toLowerCase();
+  }
+}
+
+function hasUnsafePathSegment(pathname: string): boolean {
+  for (const raw of pathname.split("/").filter(Boolean)) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      return true;
+    }
+    if (
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripIdentHeader(req: NextRequest): Headers | undefined {
+  if (!req.headers.has("x-iqpages-ident")) return undefined;
+  const headers = new Headers(req.headers);
+  headers.delete("x-iqpages-ident");
+  return headers;
 }
 
 // Read the wrapping domain's raw URL record via the gateway. The owner puts the
@@ -111,16 +165,28 @@ function identFromReferer(req: NextRequest): string | null {
 }
 
 export async function proxy(req: NextRequest) {
+  const host = req.headers.get("host") || req.nextUrl.host;
+  const firstSeg = firstPathSegment(req.nextUrl.pathname);
+
   // Host-routing: if a foreign domain CNAME'd into us, the request arrives with
   // that domain in the Host header (e.g. "zo-iq.sol.site"). Read the wrapping
   // domain's URL record and serve whatever the owner pointed it at — at the
   // wrapping URL, address bar unchanged.
-  const wrapName = snsNameFromHost(req.headers.get("host") ?? "");
-  if (wrapName) {
-    const pointer = await fetchPointer(wrapName);
+  const wrapName = snsNameFromHost(host);
+  if (wrapName || isWrappingSnsHost(host)) {
+    // Isolate wrapping SNS origins from browser.iqlabs.dev's internal routes
+    // (especially /site/<treeTxId>, which would otherwise serve arbitrary
+    // attacker HTML/JS on the victim's .sol.site origin) and reject encoded
+    // path-traversal segments before rewriting into /site/<treeTxId>/...
+    if (OWN_HOST_ONLY_PREFIXES.has(firstSeg) || hasUnsafePathSegment(req.nextUrl.pathname)) {
+      return new NextResponse("Not Found", { status: 404 });
+    }
+
+    const strippedHeaders = stripIdentHeader(req);
+    const pointer = wrapName ? await fetchPointer(wrapName) : null;
     if (pointer) {
       const reqPath = req.nextUrl.pathname;
-      const subPath = reqPath === "/" || reqPath === "" ? "" : reqPath.replace(/^\//, "");
+      const subPath = reqPath === "/" || reqPath === "" ? "" : reqPath.replace(/^\/+/, "");
       const record = interpretPointer(pointer);
 
       // Under host-routing the site lives at the host root, so its own
@@ -135,7 +201,9 @@ export async function proxy(req: NextRequest) {
         const tail = subPath || record.entry;
         const dest = req.nextUrl.clone();
         dest.pathname = `/site/${record.sig}/${tail}`;
-        return NextResponse.rewrite(dest);
+        return strippedHeaders
+          ? NextResponse.rewrite(dest, { request: { headers: strippedHeaders } })
+          : NextResponse.rewrite(dest);
       }
 
       // Otherwise the record reduced to an ident (e.g. a deployed-site PDA).
@@ -147,10 +215,26 @@ export async function proxy(req: NextRequest) {
         const tail = subPath || resolved.entry;
         const dest = req.nextUrl.clone();
         dest.pathname = `/site/${resolved.treeTxId}/${tail}`;
-        return NextResponse.rewrite(dest);
+        return strippedHeaders
+          ? NextResponse.rewrite(dest, { request: { headers: strippedHeaders } })
+          : NextResponse.rewrite(dest);
       }
     }
-    // No URL record (or unresolved) → fall through to the client app.
+    // No URL record (or unresolved) → fall through to the client app directly,
+    // never to the path-based /{ident} site rewriter below (which would let an
+    // attacker serve /<attacker.sol> on a victim's .sol.site origin).
+    return strippedHeaders
+      ? NextResponse.next({ request: { headers: strippedHeaders } })
+      : NextResponse.next();
+  }
+
+  // On our own host (browser.iqlabs.dev / localhost), pass internal routes
+  // straight through without Case 1 / Referer-based Case 2 rewriting.
+  if (OWN_HOST_ONLY_PREFIXES.has(firstSeg)) {
+    const strippedHeaders = stripIdentHeader(req);
+    return strippedHeaders
+      ? NextResponse.next({ request: { headers: strippedHeaders } })
+      : NextResponse.next();
   }
 
   const parts = req.nextUrl.pathname.split("/").filter(Boolean);
@@ -194,7 +278,8 @@ export async function proxy(req: NextRequest) {
 }
 
 export const config = {
-  // Skip Next internals, the proxy route itself, and the favicon. Everything
-  // else is checked by isIdent() above.
-  matcher: ["/((?!_next|site|table|favicon|api).*)"],
+  // Skip Next internals and the favicon. /site, /table, and /api intentionally
+  // run through proxy() so wrapping SNS hosts (*.sol.site / *.sol) cannot
+  // bypass host-routing to reach internal browser.iqlabs.dev routes directly.
+  matcher: ["/((?!_next|favicon).*)"],
 };

@@ -51,12 +51,26 @@ function replayHeaders(upstream: Response): Headers {
   return headers;
 }
 
+function isUnsafeSegment(segment: string): boolean {
+  return (
+    segment === "." ||
+    segment === ".." ||
+    segment.includes("/") ||
+    segment.includes("\\")
+  );
+}
+
 export async function GET(req: Request, ctx: { params: Promise<Params> }) {
   const { treeTxId, path } = await ctx.params;
-  const tail = (path ?? []).join("/");
+  const segments = path ?? [];
+  if (isUnsafeSegment(treeTxId) || segments.some(isUnsafeSegment)) {
+    return new NextResponse("Not Found", { status: 404 });
+  }
+  const encodedTree = encodeURIComponent(treeTxId);
+  const tail = segments.map(encodeURIComponent).join("/");
   const upstreamUrl = tail
-    ? `${GATEWAY_URL}/site/${treeTxId}/${tail}`
-    : `${GATEWAY_URL}/site/${treeTxId}`;
+    ? `${GATEWAY_URL}/site/${encodedTree}/${tail}`
+    : `${GATEWAY_URL}/site/${encodedTree}`;
 
   // Forward the client's Range (and validators) so the gateway can answer with
   // a 206 partial response instead of a full 200 the browser then rejects.
